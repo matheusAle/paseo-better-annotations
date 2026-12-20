@@ -10,7 +10,7 @@ Enable plugins on the target host under **Settings → Plugins**, then:
 paseo plugin add matheusAle/better-annotations
 ```
 
-Until the registry listing is published, install from Git with `paseo plugin add git:matheusAle/better-annotations`. Use `--host <url>` to install on another daemon. It installs as `better-annotations`. Remove the original Annotations plugin first: both draw the same toolbar and would add each annotation to a message twice.
+Until the registry listing is published, install from Git with `paseo plugin add git:matheusAle/paseo-better-annotations`. Use `--host <url>` to install on another daemon. It installs as `better-annotations`. Remove the original Annotations plugin first: both draw the same toolbar and would add each annotation to a message twice.
 
 ## Develop
 

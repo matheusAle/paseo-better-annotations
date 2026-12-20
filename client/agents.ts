@@ -13,16 +13,20 @@ export interface AgentObserver {
  */
 export interface AgentDirectory {
   has(agentId: string): boolean;
+  /** The workspace the agent works in, or null for an agent this host does not have. */
+  workspaceOf(agentId: string): string | null;
+  /** Whether a known agent works in the workspace, so its file annotations have a chat to go to. */
+  hasWorkspace(workspaceId: string): boolean;
   dispose(): void;
 }
 
 export function observeAgents(client: PluginClientContext, observer: AgentObserver): AgentDirectory {
-  const known = new Set<string>();
+  const known = new Map<string, string>();
   const lifetime = new AbortController();
 
   const upsert = (agent: { id: string; workspaceId?: string | null }) => {
     if (!agent.workspaceId) return;
-    known.add(agent.id);
+    known.set(agent.id, agent.workspaceId);
     observer.upsert({ id: agent.id, workspaceId: agent.workspaceId });
   };
   const remove = (agentId: string) => {
@@ -38,7 +42,7 @@ export function observeAgents(client: PluginClientContext, observer: AgentObserv
       subscription.subscribe({
         snapshot: ({ entries }) => {
           const live = new Set(entries.map(({ agent }) => agent.id));
-          for (const agentId of [...known]) if (!live.has(agentId)) remove(agentId);
+          for (const agentId of [...known.keys()]) if (!live.has(agentId)) remove(agentId);
           for (const { agent } of entries) upsert(agent);
         },
         update: (message) => {
@@ -55,6 +59,8 @@ export function observeAgents(client: PluginClientContext, observer: AgentObserv
 
   return {
     has: (agentId) => known.has(agentId),
+    workspaceOf: (agentId) => known.get(agentId) ?? null,
+    hasWorkspace: (workspaceId) => [...known.values()].includes(workspaceId),
     dispose() {
       lifetime.abort();
       known.clear();

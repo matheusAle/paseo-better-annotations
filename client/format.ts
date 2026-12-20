@@ -9,20 +9,105 @@ import type { Annotation } from "../shared/annotations";
 
 /**
  * Every annotation as a block in the shape Paseo sends annotated browser
- * elements in (`<browser-element …> … feedback: …`), so the agent reads both
- * kinds of annotation the same way.
+ * elements in (`<browser-element …> … feedback: …`), so the agent reads every
+ * kind of annotation the same way. A passage in a file names the file and,
+ * when known, its source lines.
  */
 export function formatAnnotations(annotations: readonly Annotation[]): string {
   return annotations
-    .map(({ quote, code, anchor, comment }) => {
-      const from = anchor && anchor.role !== "other" ? ` from="${anchor.role}"` : "";
+    .map(({ quote, code, anchor, file, comment }) => {
       const parts = [`text: ${JSON.stringify(code ? normalize(quote) : normalize(quote).trim())}`];
       if (code) parts.push(`code: ${code.language ?? "true"}`);
       const feedback = comment.trim();
       if (feedback) parts.push(`feedback: ${feedback.replace(/\n/g, "\n  ")}`);
-      return [`<chat-selection${from}>`, ...parts.map((part) => `  ${part}`), `</chat-selection>`].join("\n");
+      const tag = file ? "file-selection" : "chat-selection";
+      const attributes = file
+        ? ` path=${JSON.stringify(file.path)}${file.lines ? ` lines="${lineLabel(file.lines)}"` : ""}`
+        : anchor && anchor.role !== "other"
+          ? ` from="${anchor.role}"`
+          : "";
+      return [`<${tag}${attributes}>`, ...parts.map((part) => `  ${part}`), `</${tag}>`].join("\n");
     })
     .join("\n\n");
+}
+
+/** `12` for one line, `12-18` for several. */
+export function lineLabel(lines: { start: number; end: number }): string {
+  return lines.start === lines.end ? String(lines.start) : `${lines.start}-${lines.end}`;
+}
+
+/** Where a file passage came from, for lists: `docs/plan.md:12-18`. */
+export function fileLabel(file: { path: string; lines: { start: number; end: number } | null }): string {
+  return file.lines ? `${file.path}:${lineLabel(file.lines)}` : file.path;
+}
+
+/**
+ * The 1-based source lines a rendered passage comes from, or null when it is
+ * not in the source. Letters and digits are compared, so Markdown syntax does
+ * not get in the way; link targets and HTML tags are skipped, since the
+ * rendered text never shows them. The first occurrence wins.
+ */
+export function sourceLines(source: string, rendered: string): { start: number; end: number } | null {
+  const needle = squash(rendered);
+  if (!needle) return null;
+  let haystack = "";
+  const offsets: number[] = [];
+  for (let index = 0; index < source.length; ) {
+    const skipTo = hiddenSyntaxEnd(source, index);
+    if (skipTo > index) {
+      index = skipTo;
+      continue;
+    }
+    const point = source.codePointAt(index)!;
+    const char = String.fromCodePoint(point);
+    for (const lower of char.toLowerCase()) {
+      if (!SQUASH_KEEP.test(lower)) continue;
+      haystack += lower;
+      offsets.push(index);
+    }
+    index += char.length;
+  }
+  const at = haystack.indexOf(needle);
+  if (at < 0) return null;
+  const lineAt = (offset: number) => source.slice(0, offset).split("\n").length;
+  return { start: lineAt(offsets[at]!), end: lineAt(offsets[at + needle.length - 1]!) };
+}
+
+/**
+ * The offset of the occurrence of `needle` in `text` that starts closest to
+ * `near`, or -1 when there is none.
+ */
+export function nearestOccurrence(text: string, needle: string, near: number): number {
+  if (!needle) return -1;
+  let best = -1;
+  for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + 1)) {
+    if (best < 0 || Math.abs(at - near) < Math.abs(best - near)) best = at;
+    if (at > near) break;
+  }
+  return best;
+}
+
+/** The language a file's extension names, for the `code:` line of a passage. */
+export function languageOf(path: string): string | null {
+  const name = path.split("/").pop() ?? "";
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : null;
+}
+
+const SQUASH_KEEP = /^[\p{L}\p{N}]$/u;
+
+/** Past a link target `](…)` or an HTML tag that starts at `index`; `index` otherwise. */
+function hiddenSyntaxEnd(source: string, index: number): number {
+  const char = source[index];
+  if (char === "]" && source[index + 1] === "(") {
+    const close = source.indexOf(")", index + 2);
+    if (close > 0 && !source.slice(index + 2, close).includes("\n")) return close + 1;
+  }
+  if (char === "<") {
+    const close = source.indexOf(">", index + 1);
+    if (close > 0 && /^\/?[A-Za-z][^<>\n]*$/.test(source.slice(index + 1, close))) return close + 1;
+  }
+  return index;
 }
 
 /** Where `block` lands after `existing` text: always its own paragraph. */

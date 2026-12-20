@@ -3,7 +3,7 @@ import { Platform } from "react-native";
 import type { Annotation } from "../shared/annotations";
 import { startNewChat, type SendBehavior } from "./actions";
 import type { AgentDirectory } from "./agents";
-import type { AnnotationStore } from "./store";
+import type { AnnotationStore, NewAnnotation } from "./store";
 import {
   COMPOSER,
   agentIdAround,
@@ -24,13 +24,14 @@ import { installPageStyle } from "./web/theme";
 /** How long a newly opened chat may take to show its composer. */
 const COMPOSER_WAIT_MS = 4000;
 
-/** The installed chat markers, for the composer pill's "show in chat". */
+/** The installed markers, for the composer pill's "show the passage". */
 let installedMarkers: Markers | null = null;
 
 /**
- * The chat-side features: the selection toolbar, comment cards, chat markers,
- * and annotations joining sent messages. Web and desktop only; elsewhere the
- * composer pill is the whole plugin. Returns cleanup.
+ * The page-side features: the selection toolbar over chats and Markdown file
+ * views, comment cards, markers, and annotations joining sent messages. Web
+ * and desktop only; elsewhere the composer pill is the whole plugin. Returns
+ * cleanup.
  */
 export function installWebAnnotations(
   client: PluginClientContext,
@@ -39,47 +40,54 @@ export function installWebAnnotations(
 ): () => void {
   if (Platform.OS !== "web" || !isWebDom()) return () => {};
 
-  const toAnnotation = (passage: Passage, agentId: string, comment: string) => ({
-    agentId,
-    quote: passage.quote,
-    code: passage.code,
-    anchorText: passage.anchorText,
-    anchor: agentId === passage.agentId ? passage.anchor : null,
-    comment,
-  });
+  /** `askedIn` is the new chat an "Ask in new chat" annotation waits in. */
+  const toAnnotation = (passage: Passage, comment: string, askedIn?: string): NewAnnotation => {
+    const { target, quote, code, anchorText } = passage;
+    const common = { quote, code, anchorText, comment };
+    if (target.kind === "file") {
+      const { workspaceId, path, lines } = target;
+      return { ...common, agentId: null, file: { workspaceId, path, lines }, anchor: null };
+    }
+    const agentId = askedIn ?? target.agentId;
+    return { ...common, agentId, file: null, anchor: agentId === target.agentId ? target.anchor : null };
+  };
 
   const removePageStyle = installPageStyle();
   let markers: Markers | null = null;
   const popover = installPopover({
-    owns: (agentId) => agents.has(agentId),
+    owns: (target) => (target.kind === "chat" ? agents.has(target.agentId) : agents.hasWorkspace(target.workspaceId)),
     async add(passage, comment) {
-      await store.add(toAnnotation(passage, passage.agentId, comment));
+      await store.add(toAnnotation(passage, comment));
+      // A file view has no message box to return to.
+      if (passage.target.kind !== "chat") return;
       // Back to the message box, unless a click outside the card put focus elsewhere.
       const active = web.document.activeElement;
       const fromCard =
         !active || active === web.document.body || active.getAttribute("data-paseo-annotations-field") !== null;
-      if (fromCard) composerAround(passage.transcript)?.focus({ preventScroll: true });
+      if (fromCard) composerAround(passage.surface)?.focus({ preventScroll: true });
     },
     async ask(passage, comment) {
+      // The toolbar offers "Ask in new chat" for chat passages only.
+      if (passage.target.kind !== "chat") throw new Error("Ask in new chat works from a chat.");
       const serverId = currentServerId();
       if (!serverId) throw new Error("Could not tell which host this chat is on.");
       const chat = await startNewChat(client.paseo, {
-        sourceAgentId: passage.agentId,
+        sourceAgentId: passage.target.agentId,
         anchorText: passage.anchorText,
         comment,
       });
-      await store.add(toAnnotation(passage, chat.agentId, comment));
+      await store.add(toAnnotation(passage, comment, chat.agentId));
       openAgentTab({ serverId, workspaceId: chat.workspaceId, agentId: chat.agentId });
       focusComposerWhenShown(chat.agentId);
     },
     save: (annotation, comment) => store.setComment(annotation, comment),
-    remove: (annotation) => store.remove(annotation.agentId, [annotation.id]),
+    remove: (annotation) => store.remove([annotation.id]),
     closed: (annotation) => markers?.release(annotation.id),
   });
   const installed = installMarkers(store, popover.showAnnotation);
   markers = installed;
   installedMarkers = installed;
-  const removeSendHook = installSendHook(store);
+  const removeSendHook = installSendHook(store, agents);
 
   return () => {
     if (installedMarkers === installed) installedMarkers = null;
@@ -91,10 +99,10 @@ export function installWebAnnotations(
 }
 
 /**
- * Shows an annotated passage in the chat and opens its card there; false when
- * the passage is not on screen or this client has no chat DOM.
+ * Shows an annotated passage in its chat or file view and opens its card
+ * there; false when the passage is not on screen or this client has no DOM.
  */
-export function editAnnotationInChat(annotation: Annotation): boolean {
+export function editAnnotationInPlace(annotation: Annotation): boolean {
   return installedMarkers?.reveal(annotation, { edit: true }) ?? false;
 }
 

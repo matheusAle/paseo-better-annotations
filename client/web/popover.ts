@@ -1,7 +1,8 @@
 /*
- * The floating UI: a toolbar over a chat selection, the comment card that
- * opens from it, and the card a chat marker opens for an existing annotation.
- * The cards never repeat the passage: it stays marked in the chat behind them.
+ * The floating UI: a toolbar over a selection in a chat, a Markdown file
+ * Preview, or a file's Source view, the comment card that opens from it, and the card a marker opens for
+ * an existing annotation. The cards never repeat the passage: it stays marked
+ * behind them.
  *
  * Plugins have no portal, so it lives in a shadow root on `document.body`; the
  * chat clips and translates its own content, and the app's global CSS would
@@ -12,15 +13,22 @@
  */
 
 import { copyText } from "@getpaseo/plugin/client/react-native";
-import type { Annotation } from "../../shared/annotations";
+import type { Annotation, FileTarget } from "../../shared/annotations";
+import { languageOf, sourceLines } from "../format";
+import { readCodeSelection } from "./code";
 import { logError } from "../log";
 import {
   CHAT_SCROLL,
   agentIdAround,
+  codeViewOf,
   elementOf,
+  fileFrameAround,
+  fileViewOf,
   isVisible,
   readPassage,
   rowAnchor,
+  sourceEditorAround,
+  sourceFileOf,
   web,
   type DomButton,
   type DomElement,
@@ -34,18 +42,23 @@ import {
 } from "./dom";
 import { DRAFT_HIGHLIGHT, SURFACE_CSS, applyThemeTokens, clamp, createLayer, icon } from "./theme";
 
-/** A selected chat passage, ready to become an annotation. */
+/** Where a selected passage lives: a chat, or a file's Preview or Source. */
+export type PassageTarget =
+  | { kind: "chat"; agentId: string; anchor: Annotation["anchor"] }
+  | ({ kind: "file" } & FileTarget);
+
+/** A selected passage, ready to become an annotation. */
 export interface Passage extends PassageSource {
-  agentId: string;
-  transcript: DomElement;
+  target: PassageTarget;
+  /** The chat transcript, file Preview frame, or Source editor the selection sits in. */
+  surface: DomElement;
   /** The selection's rendered text; finds the passage again later. */
   anchorText: string;
-  anchor: Annotation["anchor"];
 }
 
 export interface PopoverActions {
-  /** Whether the selected chat's agent lives on this installation's host. */
-  owns(agentId: string): boolean;
+  /** Whether the selected chat's agent, or the file's workspace, lives on this installation's host. */
+  owns(target: PassageTarget): boolean;
   add(passage: Passage, comment: string): Promise<void>;
   ask(passage: Passage, comment: string): Promise<void>;
   save(annotation: Annotation, comment: string): Promise<void>;
@@ -89,6 +102,7 @@ const POPOVER_CSS = `
 .panel { position: fixed; display: none; }
 .panel[data-open] { display: block; }
 .toolbar { display: flex; align-items: center; gap: 2px; padding: 4px; }
+.divider[hidden] { display: none; }
 .divider { width: 1px; align-self: stretch; margin: 4px 2px; background: var(--colors-border-accent); }
 .toolbar .icon-button { width: 28px; height: 28px; }
 /* The comment card is Paseo's browser annotation card. */
@@ -140,7 +154,7 @@ const MARKUP = `
     <button class="item" data-action="add">Add to chat</button>
     <span class="divider" aria-hidden="true"></span>
     <button class="item" data-action="ask">Ask in new chat</button>
-    <span class="divider" aria-hidden="true"></span>
+    <span class="divider" data-for="ask" aria-hidden="true"></span>
     <button class="icon-button" data-action="copy" title="Copy" aria-label="Copy selection">${icon("copy")}</button>
   </div>
   <div class="card" role="dialog" aria-labelledby="card-title">
@@ -219,8 +233,8 @@ export function installPopover(actions: PopoverActions): Popover {
   let busy = false;
   let pending = 0;
   let flashTimer = 0;
-  /** The chat an open card belongs to; the card closes when it goes away. */
-  let cardChat: DomElement | null = null;
+  /** The chat or file view an open card belongs to; the card closes when it goes away. */
+  let cardSurface: DomElement | null = null;
   /** Where an open card hangs; read again whenever the chat scrolls or resizes. */
   let cardAnchor: { rect: () => DomRect | null; align: "center" | "end" } | null = null;
   const placeCard = () => {
@@ -260,7 +274,7 @@ export function installPopover(actions: PopoverActions): Popover {
     web.window.clearTimeout(flashTimer);
     const closing = mode;
     mode = { kind: "hidden" };
-    cardChat = null;
+    cardSurface = null;
     cardAnchor = null;
     draft?.clear();
     setBusy(false);
@@ -280,6 +294,10 @@ export function installPopover(actions: PopoverActions): Popover {
   const showToolbar = (selected: Selected) => {
     mode = { kind: "toolbar", selected };
     button("copy").innerHTML = icon("copy");
+    // A file has no chat to start the new one from.
+    const canAsk = selected.passage.target.kind === "chat";
+    button("ask").hidden = !canAsk;
+    root.querySelector('[data-for="ask"]')!.hidden = !canAsk;
     open("toolbar", selected.anchor);
     place(selected.first, "above", "center");
   };
@@ -287,7 +305,7 @@ export function installPopover(actions: PopoverActions): Popover {
   const openCompose = (intent: "add" | "ask", selected: Selected) => {
     mode = { kind: "compose", intent, selected };
     open("card", selected.anchor);
-    cardChat = selected.passage.transcript;
+    cardSurface = selected.passage.surface;
     draft?.clear();
     draft?.add(selected.range);
     title.textContent = intent === "add" ? "Annotate selection" : "Ask about selection";
@@ -316,7 +334,7 @@ export function installPopover(actions: PopoverActions): Popover {
     mode = { kind: "annotation", annotation };
     draft?.clear();
     open("card", reference);
-    cardChat = reference;
+    cardSurface = reference;
     const isPending = annotation.status === "pending";
     title.textContent = isPending ? "Annotation" : "Sent annotation";
     showField(isPending);
@@ -476,14 +494,14 @@ export function installPopover(actions: PopoverActions): Popover {
   window.addEventListener("scroll", onViewportChange, true);
   window.addEventListener("resize", onViewportChange);
 
-  // A tab switch, navigation, or archive can take the chat away under a card.
+  // A tab switch, navigation, or archive can take the chat or file away under a card.
   let watchFrame = 0;
   const watchCard = () => {
     watchFrame = 0;
-    if (cardChat && !(cardChat.isConnected && isVisible(cardChat))) hide();
+    if (cardSurface && !(cardSurface.isConnected && isVisible(cardSurface))) hide();
   };
   const cardObserver = new web.MutationObserver(() => {
-    if (cardChat && watchFrame === 0) watchFrame = window.requestAnimationFrame(watchCard);
+    if (cardSurface && watchFrame === 0) watchFrame = window.requestAnimationFrame(watchCard);
   });
   cardObserver.observe(document.body, {
     childList: true,
@@ -515,9 +533,9 @@ export function installPopover(actions: PopoverActions): Popover {
 
 /**
  * The live selection, or null unless it is non-empty, both ends sit in the same
- * chat transcript, and that chat belongs to a known agent.
+ * chat transcript, file Preview, or Source editor, and this host owns it.
  */
-function readSelection(ignore: DomElement, owns: (agentId: string) => boolean): Selected | null {
+function readSelection(ignore: DomElement, owns: (target: PassageTarget) => boolean): Selected | null {
   const selection = web.window.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
   const anchorText = selection.toString();
@@ -527,10 +545,8 @@ function readSelection(ignore: DomElement, owns: (agentId: string) => boolean): 
   const start = elementOf(range.startContainer);
   const end = elementOf(range.endContainer);
   if (!start || !end || ignore.contains(start)) return null;
-  const transcript = start.closest(CHAT_SCROLL);
-  if (!transcript || end.closest(CHAT_SCROLL) !== transcript) return null;
-  const agentId = agentIdAround(transcript);
-  if (!agentId || !owns(agentId)) return null;
+  const located = locateSelection(start, end, range, anchorText);
+  if (!located || !owns(located.target)) return null;
 
   const rects = range.getClientRects();
   const bounds = range.getBoundingClientRect();
@@ -539,18 +555,52 @@ function readSelection(ignore: DomElement, owns: (agentId: string) => boolean): 
   if (first.width === 0 && first.height === 0) return null;
 
   return {
-    passage: {
-      ...readPassage(selection, range, start),
-      agentId,
-      transcript,
-      anchorText,
-      anchor: rowAnchor(start),
-    },
+    passage: { ...readPassage(selection, range, start), anchorText, ...located },
     range: range.cloneRange(),
     first,
     last,
     anchor: start,
   };
+}
+
+/**
+ * The chat or file both ends of a selection sit in, or null when they differ.
+ * In a Source view the passage is the exact source text, so it also replaces
+ * what the page selection reads.
+ */
+function locateSelection(
+  start: DomElement,
+  end: DomElement,
+  range: DomRange,
+  anchorText: string,
+): ({ target: PassageTarget; surface: DomElement } & Partial<PassageSource & { anchorText: string }>) | null {
+  const transcript = start.closest(CHAT_SCROLL);
+  if (transcript) {
+    if (end.closest(CHAT_SCROLL) !== transcript) return null;
+    const agentId = agentIdAround(transcript);
+    return agentId ? { target: { kind: "chat", agentId, anchor: rowAnchor(start) }, surface: transcript } : null;
+  }
+  const editor = sourceEditorAround(start);
+  if (editor) {
+    if (sourceEditorAround(end) !== editor) return null;
+    const file = sourceFileOf(editor);
+    const view = codeViewOf(editor);
+    const code = view ? readCodeSelection(view, range) : null;
+    if (!file || !code) return null;
+    return {
+      target: { kind: "file", workspaceId: file.workspaceId, path: file.path, lines: code.lines },
+      surface: editor,
+      quote: code.quote,
+      anchorText: code.quote,
+      code: { language: languageOf(file.path) },
+    };
+  }
+  const frame = fileFrameAround(start);
+  if (!frame || fileFrameAround(end) !== frame) return null;
+  const file = fileViewOf(frame);
+  if (!file) return null;
+  const lines = file.source ? sourceLines(file.source, anchorText) : null;
+  return { target: { kind: "file", workspaceId: file.workspaceId, path: file.path, lines }, surface: frame };
 }
 
 function createDraftHighlight(): DomHighlight | null {

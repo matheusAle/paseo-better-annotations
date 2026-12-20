@@ -4,7 +4,8 @@
  * Paseo has no plugin API for chat selections, the message box, or chat
  * decorations, so the web client reads and writes the app's own markup. Every
  * host selector is listed in this file; when a Paseo release renames one, this
- * is the place to fix. Checked against Paseo 0.11.1.
+ * is the place to fix. Checked against Paseo 0.11.1; the Markdown file view
+ * and the Source view against Paseo 0.22.1.
  *
  * The plugin typechecks without the DOM library, so the browser APIs it uses
  * are declared here by hand and reached through `web`. Only code under
@@ -47,6 +48,23 @@ const CODE_SPAN = '[data-paseo-markdown-tag="code"]';
 const CODE_LANGUAGE_ATTRIBUTE = "data-paseo-markdown-language";
 /** Monospace surfaces such as tool output. */
 const CODE_SURFACE = "[data-pmono]";
+/**
+ * A Markdown file's rendered Preview (Paseo 0.12 and later). The component
+ * around it takes the file's `filePath`, `source`, and `workspaceRoot`; the
+ * file panel above that takes the `workspaceId`.
+ */
+const FILE_PREVIEW = '[data-testid="markdown-preview-frame"]';
+/**
+ * A file's Source view, editable or read-only: a CodeMirror editor. The
+ * component around it takes the file's `filename`; the file panel above that
+ * takes the `workspaceId`.
+ */
+const SOURCE_EDITOR = '[data-testid="file-source-editor"]';
+/** CodeMirror's content element; it keeps the editor's tile, whose root holds the view. */
+const CODE_CONTENT = ".cm-content";
+const CODE_TILE_PROPERTY = "cmTile";
+/** Where older CodeMirror 6 releases kept the content view, whose `rootView` holds the view. */
+const LEGACY_CODE_VIEW_PROPERTY = "cmView";
 /** The app opens an agent's tab when a web notification is clicked. */
 const OPEN_AGENT_EVENT = "paseo:web-notification-click";
 /** Where the app keeps Settings; the legacy key predates the current one. */
@@ -160,7 +178,9 @@ export interface DomTextArea extends DomElement {
 
 export interface DomRange {
   readonly startContainer: DomNode;
+  readonly startOffset: number;
   readonly endContainer: DomNode;
+  readonly endOffset: number;
   readonly commonAncestorContainer: DomNode;
   setStart(node: DomNode, offset: number): void;
   setEnd(node: DomNode, offset: number): void;
@@ -294,17 +314,152 @@ export function agentIdAround(element: DomElement): string | null {
 }
 
 function agentIdFromFiber(element: DomElement): string | null {
+  return stringPropsAbove(element, ["agentId"]).agentId ?? null;
+}
+
+/**
+ * The nearest non-empty string value of each prop in `names`, read from the
+ * components above `element`. The walk ends once every prop is found.
+ */
+function stringPropsAbove<Name extends string>(
+  element: DomElement,
+  names: readonly Name[],
+): Partial<Record<Name, string>> {
+  const found: Partial<Record<Name, string>> = {};
+  let missing = names.length;
   const key = Object.keys(element).find((name) => name.startsWith(REACT_FIBER_PREFIX));
   let fiber: unknown = key ? Reflect.get(element, key) : null;
-  for (let depth = 0; depth < FIBER_DEPTH && fiber && typeof fiber === "object"; depth += 1) {
+  for (let depth = 0; depth < FIBER_DEPTH && missing > 0 && fiber && typeof fiber === "object"; depth += 1) {
     const props: unknown = Reflect.get(fiber, "memoizedProps");
-    if (props && typeof props === "object" && "agentId" in props) {
-      const { agentId } = props;
-      if (typeof agentId === "string" && agentId) return agentId;
+    if (props && typeof props === "object") {
+      for (const name of names) {
+        if (found[name] !== undefined || !(name in props)) continue;
+        const value: unknown = Reflect.get(props, name);
+        if (typeof value !== "string" || !value) continue;
+        found[name] = value;
+        missing -= 1;
+      }
     }
     fiber = Reflect.get(fiber, "return");
   }
-  return null;
+  return found;
+}
+
+/** The Markdown file a Preview frame shows. */
+export interface FileView {
+  workspaceId: string;
+  /** Relative to the workspace when the file is inside it. */
+  path: string;
+  /** The file's Markdown, front matter included; empty when the host did not expose it. */
+  source: string;
+}
+
+export function visibleFileViews(): DomElement[] {
+  return Array.from(web.document.querySelectorAll(FILE_PREVIEW)).filter(isVisible);
+}
+
+/** The file Preview frame `element` sits in. */
+export function fileFrameAround(element: DomElement): DomElement | null {
+  return element.closest(FILE_PREVIEW);
+}
+
+/** Which file a Preview frame shows, or null when the host's components changed shape. */
+export function fileViewOf(frame: DomElement): FileView | null {
+  const { filePath, workspaceId, workspaceRoot, source } = stringPropsAbove(frame, [
+    "filePath",
+    "workspaceId",
+    "workspaceRoot",
+    "source",
+  ]);
+  if (!filePath || !workspaceId) return null;
+  return { workspaceId, path: relativeTo(workspaceRoot, filePath), source: source ?? "" };
+}
+
+export function visibleSourceEditors(): DomElement[] {
+  return Array.from(web.document.querySelectorAll(SOURCE_EDITOR)).filter(isVisible);
+}
+
+/** The Source editor `element` sits in. */
+export function sourceEditorAround(element: DomElement): DomElement | null {
+  return element.closest(SOURCE_EDITOR);
+}
+
+/** Which file a Source editor shows, or null when the host's components changed shape. */
+export function sourceFileOf(editor: DomElement): { workspaceId: string; path: string } | null {
+  const { filename, workspaceId, workspaceRoot } = stringPropsAbove(editor, [
+    "filename",
+    "workspaceId",
+    "workspaceRoot",
+  ]);
+  if (!filename || !workspaceId) return null;
+  return { workspaceId, path: relativeTo(workspaceRoot, filename) };
+}
+
+/** Whether the Source editor takes typing; the read-only view does not. */
+export function isEditableCode(editor: DomElement): boolean {
+  return editor.querySelector(CODE_CONTENT)?.getAttribute("contenteditable") === "true";
+}
+
+/** The parts of a CodeMirror `EditorView` the plugin reads. */
+export interface CodeView {
+  readonly state: {
+    readonly doc: {
+      readonly length: number;
+      readonly lines: number;
+      line(number: number): { readonly from: number; readonly to: number };
+      lineAt(position: number): { readonly number: number; readonly from: number };
+    };
+    sliceDoc(from?: number, to?: number): string;
+  };
+  /** The rendered part of the document; lines outside it are not in the DOM. */
+  readonly viewport: { readonly from: number; readonly to: number };
+  posAtDOM(node: DomNode, offset?: number): number;
+  domAtPos(position: number): { readonly node: DomNode; readonly offset: number };
+}
+
+/**
+ * The CodeMirror view of a Source editor, as `EditorView.findFromDOM` finds
+ * it, or null when CodeMirror changed where it keeps it.
+ */
+export function codeViewOf(editor: DomElement): CodeView | null {
+  const content = editor.querySelector(CODE_CONTENT);
+  if (!content) return null;
+  const tile: unknown = Reflect.get(content, CODE_TILE_PROPERTY);
+  const legacy: unknown = Reflect.get(content, LEGACY_CODE_VIEW_PROPERTY);
+  const view =
+    readPath(tile, ["root", "view"]) ?? readPath(legacy, ["rootView", "view"]);
+  return isCodeView(view) ? view : null;
+}
+
+function readPath(from: unknown, path: readonly string[]): unknown {
+  let value = from;
+  for (const key of path) {
+    if (!value || typeof value !== "object") return null;
+    value = Reflect.get(value, key);
+  }
+  return value ?? null;
+}
+
+function isCodeView(value: unknown): value is CodeView {
+  if (!value || typeof value !== "object") return false;
+  const state: unknown = Reflect.get(value, "state");
+  return (
+    typeof Reflect.get(value, "posAtDOM") === "function" &&
+    typeof Reflect.get(value, "domAtPos") === "function" &&
+    typeof readPath(value, ["viewport", "from"]) === "number" &&
+    typeof readPath(state, ["sliceDoc"]) === "function"
+  );
+}
+
+/** The same file named two ways, as a workspace-relative and an absolute path may. */
+export function samePath(left: string, right: string): boolean {
+  return left === right || left.endsWith(`/${right}`) || right.endsWith(`/${left}`);
+}
+
+function relativeTo(root: string | undefined, path: string): string {
+  if (!root) return path;
+  const base = root.endsWith("/") ? root : `${root}/`;
+  return path.startsWith(base) ? path.slice(base.length) : path;
 }
 
 export function visibleTranscripts(): DomElement[] {

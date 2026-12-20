@@ -1,13 +1,19 @@
 /*
- * Annotated passages in the chat, drawn the way Paseo marks annotated browser
- * elements: a numbered blue badge at the passage while its annotation waits
- * for the next message. The text itself is tinted through the CSS Custom
+ * Annotated passages in chats and file views (Markdown Preview and Source), drawn the way Paseo
+ * marks annotated browser elements: a numbered blue badge at the passage while
+ * its annotation waits for the next message. The text itself is tinted through the CSS Custom
  * Highlight API, so the app's markup is never touched, and clicking the badge
  * or the tinted text opens the annotation.
  *
- * Passages are found again by their text, preferring the transcript rows of
- * the message they came from. Rows outside the app's render window are not in
- * the DOM; their badges appear when the user scrolls them back in.
+ * Passages are found again by their text: in a chat, preferring the
+ * transcript rows of the message they came from; in a file's Preview,
+ * anywhere in it; in its Source, nearest the lines they were made on. Rows and
+ * lines outside the app's render window are not in the DOM; their badges
+ * appear when the user scrolls them back in.
+ *
+ * Badges in a chat follow the order of the chat's own annotations, badges in a
+ * file the order of the workspace's file annotations, as the composer pill
+ * lists them.
  */
 
 import type { Annotation } from "../../shared/annotations";
@@ -17,8 +23,15 @@ import {
   MESSAGE_ROW,
   USER_MESSAGE,
   agentIdAround,
+  codeViewOf,
   elementOf,
+  fileViewOf,
   findPassage,
+  isEditableCode,
+  samePath,
+  sourceFileOf,
+  visibleFileViews,
+  visibleSourceEditors,
   visibleTranscripts,
   web,
   type DomButton,
@@ -29,6 +42,7 @@ import {
   type DomRange,
   type DomRect,
 } from "./dom";
+import { codeSignature, locateInCode } from "./code";
 import { BADGE_COLOR, createLayer } from "./theme";
 
 /** Paseo's browser annotation badge: 18px tall, 600 11px numerals, white on blue. */
@@ -55,23 +69,32 @@ const BADGE_CSS = `
 }
 `;
 
-interface Located {
-  range: DomRange;
-  /** The transcript rows searched, so a cached miss expires when they change. */
-  signature: string;
-}
-
 interface Visible {
   annotation: Annotation;
   range: DomRange;
-  /** The transcript, whose font and theme an opened card takes. */
+  /** The transcript or file view, whose font and theme an opened card takes. */
   reference: DomElement;
+  /** Whether clicking the tinted text opens the card; in an editor a click places the cursor. */
+  clickable: boolean;
+}
+
+/** A chat or file on screen, with the annotations it can show, in badge order. */
+interface Surface {
+  reference: DomElement;
+  annotations: readonly Annotation[];
+  /** Whether `annotation` belongs here; the others still count toward badge numbers. */
+  shows(annotation: Annotation): boolean;
+  search(annotation: Annotation): DomRange | null;
+  /** Changes when the searched content does, so a cached miss expires. */
+  signature: string;
+  clickable: boolean;
 }
 
 export interface Markers {
   /**
-   * Scrolls the chat to the annotated passage and emphasizes it, briefly or,
-   * with `edit`, while its card is open; false when the passage is not on screen.
+   * Scrolls the chat or file to the annotated passage and emphasizes it,
+   * briefly or, with `edit`, while its card is open; false when the passage is
+   * not on screen.
    */
   reveal(annotation: Annotation, options?: { edit?: boolean }): boolean;
   /** The annotation's card closed: drop the emphasis its opening added. */
@@ -89,7 +112,8 @@ export function installMarkers(
   const { host, root } = createLayer("markers", 2147482000);
   root.innerHTML = `<style>${BADGE_CSS}</style>`;
   const highlights = createHighlights();
-  const found = new Map<string, Located>();
+  /** The last range each annotation was found at. */
+  const found = new Map<string, DomRange>();
   const misses = new Map<string, string>();
   /** Badges by annotation id, so a badge keeps its element across refreshes. */
   const badges = new Map<string, { element: DomButton; entry: Visible }>();
@@ -109,20 +133,16 @@ export function installMarkers(
     visible = [];
     const shown = new Set<string>();
 
-    for (const transcript of visibleTranscripts()) {
-      const agentId = agentIdAround(transcript);
-      if (!agentId) continue;
-      const annotations = store.get(agentId);
-      if (annotations.length === 0) continue;
-      const bounds = transcript.getBoundingClientRect();
-      const signature = rowSignature(transcript);
-      // Waiting annotations are numbered in the order the composer pill lists them.
+    for (const surface of surfacesOnScreen()) {
+      if (surface.annotations.length === 0) continue;
+      const bounds = surface.reference.getBoundingClientRect();
       let number = 0;
-      for (const annotation of annotations) {
+      for (const annotation of surface.annotations) {
         if (annotation.status === "pending") number += 1;
-        const range = locate(transcript, annotation, signature);
+        if (!surface.shows(annotation)) continue;
+        const range = locate(surface, annotation);
         if (!range) continue;
-        const entry = { annotation, range, reference: transcript };
+        const entry = { annotation, range, reference: surface.reference, clickable: surface.clickable };
         visible.push(entry);
         highlights?.[annotation.status].add(range);
         if (annotation.id === hovered || annotation.id === opened || annotation.id === revealed) {
@@ -143,6 +163,41 @@ export function installMarkers(
       badge.element.remove();
       badges.delete(id);
     }
+  };
+
+  /** Every visible chat, file Preview, and Source editor. */
+  const surfacesOnScreen = (): Surface[] => {
+    const surfaces: Surface[] = [];
+    for (const transcript of visibleTranscripts()) {
+      const agentId = agentIdAround(transcript);
+      if (agentId) surfaces.push(chatSurface(transcript, store.inChat(agentId)));
+    }
+    for (const preview of visibleFileViews()) {
+      const file = fileViewOf(preview);
+      if (!file) continue;
+      surfaces.push({
+        reference: preview,
+        annotations: store.inFiles(file.workspaceId),
+        shows: (annotation) => Boolean(annotation.file && samePath(annotation.file.path, file.path)),
+        search: (annotation) => findPassage([preview], annotation.anchorText),
+        signature: `${file.path}:${file.source.length}`,
+        clickable: true,
+      });
+    }
+    for (const editor of visibleSourceEditors()) {
+      const file = sourceFileOf(editor);
+      const view = codeViewOf(editor);
+      if (!file || !view) continue;
+      surfaces.push({
+        reference: editor,
+        annotations: store.inFiles(file.workspaceId),
+        shows: (annotation) => Boolean(annotation.file && samePath(annotation.file.path, file.path)),
+        search: (annotation) => locateInCode(view, annotation),
+        signature: codeSignature(view, file.path),
+        clickable: !isEditableCode(editor),
+      });
+    }
+    return surfaces;
   };
 
   const showBadge = (entry: Visible, number: number, left: number, top: number) => {
@@ -174,29 +229,19 @@ export function installMarkers(
     badge.element.style.setProperty("top", `${Math.round(top)}px`);
   };
 
-  const locate = (transcript: DomElement, annotation: Annotation, signature: string): DomRange | null => {
-    const { anchor } = annotation;
-    if (!anchor) return null;
+  const locate = (surface: Surface, annotation: Annotation): DomRange | null => {
     const cached = found.get(annotation.id);
-    if (cached && isIntact(cached.range, annotation.anchorText)) return cached.range;
-    if (misses.get(annotation.id) === signature) return null;
-    const rows = Array.from(transcript.querySelectorAll(MESSAGE_ROW)).filter(
-      (row) => row.getAttribute(MESSAGE_ID_ATTRIBUTE) === anchor.messageId,
-    );
-    // A prompt sent from this client gets a different row id after a reload,
-    // so a passage in the user's own message is also looked for in every user
-    // message, oldest first.
-    const range =
-      (rows.length > 0 ? findPassage(rows, annotation.anchorText) : null) ??
-      (anchor.role === "user"
-        ? findPassage(Array.from(transcript.querySelectorAll(USER_MESSAGE)), annotation.anchorText)
-        : null);
+    if (cached && isIntact(cached, annotation.anchorText) && surface.reference.contains(cached.startContainer)) {
+      return cached;
+    }
+    if (misses.get(annotation.id) === surface.signature) return null;
+    const range = surface.search(annotation);
     if (range) {
-      found.set(annotation.id, { range, signature });
+      found.set(annotation.id, range);
       misses.delete(annotation.id);
     } else {
       found.delete(annotation.id);
-      misses.set(annotation.id, signature);
+      misses.set(annotation.id, surface.signature);
     }
     return range;
   };
@@ -210,7 +255,7 @@ export function installMarkers(
     open(
       annotation,
       () => {
-        const current = found.get(annotation.id)?.range ?? range;
+        const current = found.get(annotation.id) ?? range;
         if (!current.startContainer.isConnected) return null;
         const rects = current.getClientRects();
         return rects.length > 0 ? rects[rects.length - 1]! : null;
@@ -222,14 +267,14 @@ export function installMarkers(
   };
 
   // Clicking highlighted text opens its annotation, unless the click ends a
-  // text selection or lands on a link or button.
+  // text selection, lands on a link or button, or places an editor's cursor.
   const onClick: DomListener = (raw) => {
     const event = raw as DomMouseEvent;
     if (web.window.getSelection()?.isCollapsed === false) return;
     const target = elementOf(event.target);
     if (!target || target.closest("a, button")) return;
     for (const entry of visible) {
-      if (!entry.reference.contains(target)) continue;
+      if (!entry.clickable || !entry.reference.contains(target)) continue;
       const hit = Array.from(entry.range.getClientRects()).some(
         (rect) =>
           event.clientX >= rect.left &&
@@ -251,14 +296,19 @@ export function installMarkers(
 
   return {
     reveal(annotation, options) {
-      const transcript = visibleTranscripts().find((element) => agentIdAround(element) === annotation.agentId);
-      const range = transcript ? locate(transcript, annotation, rowSignature(transcript)) : null;
+      const surface = surfacesOnScreen().find(
+        (candidate) =>
+          candidate.shows(annotation) && candidate.annotations.some((entry) => entry.id === annotation.id),
+      );
+      const range = surface ? locate(surface, annotation) : null;
       const start = range ? elementOf(range.startContainer) : null;
-      if (!transcript || !range || !start) return false;
+      if (!surface || !range || !start) return false;
       if (options?.edit) {
         // An instant scroll, so the card opens where the passage ends up.
         start.scrollIntoView({ block: "center", behavior: "auto" });
-        web.window.requestAnimationFrame(() => openCard({ annotation, range, reference: transcript }));
+        web.window.requestAnimationFrame(() =>
+          openCard({ annotation, range, reference: surface.reference, clickable: surface.clickable }),
+        );
         return true;
       }
       start.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -305,6 +355,33 @@ function createHighlights(): Record<HighlightName, DomHighlight> | null {
     registry.set(`paseo-annotation-${name}`, highlight);
   }
   return highlights;
+}
+
+/** A chat's surface: the annotation's own message rows first, then, for the user's prompts, every one. */
+function chatSurface(transcript: DomElement, annotations: readonly Annotation[]): Surface {
+  return {
+    reference: transcript,
+    annotations,
+    shows: (annotation) => annotation.anchor !== null,
+    search(annotation) {
+      const { anchor } = annotation;
+      if (!anchor) return null;
+      const rows = Array.from(transcript.querySelectorAll(MESSAGE_ROW)).filter(
+        (row) => row.getAttribute(MESSAGE_ID_ATTRIBUTE) === anchor.messageId,
+      );
+      // A prompt sent from this client gets a different row id after a reload,
+      // so a passage in the user's own message is also looked for in every user
+      // message, oldest first.
+      return (
+        (rows.length > 0 ? findPassage(rows, annotation.anchorText) : null) ??
+        (anchor.role === "user"
+          ? findPassage(Array.from(transcript.querySelectorAll(USER_MESSAGE)), annotation.anchorText)
+          : null)
+      );
+    },
+    signature: rowSignature(transcript),
+    clickable: true,
+  };
 }
 
 /** The rendered rows, so a passage that was not found is searched again only when they change. */

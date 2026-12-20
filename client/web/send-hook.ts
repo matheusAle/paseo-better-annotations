@@ -1,5 +1,6 @@
 /*
- * Pending annotations join the next message sent from the agent's composer.
+ * Pending annotations join the next message sent from the agent's composer:
+ * the chat's own, and those on files of the agent's workspace.
  *
  * Paseo has no hook before a message is sent, so this listens in the capture
  * phase, ahead of the composer: on Enter, or a press of the send button, the
@@ -11,6 +12,7 @@
  */
 
 import type { Annotation } from "../../shared/annotations";
+import type { AgentDirectory } from "../agents";
 import { formatAnnotations, paragraphAfter } from "../format";
 import { logError } from "../log";
 import type { AnnotationStore } from "../store";
@@ -28,28 +30,28 @@ import {
   type DomTextArea,
 } from "./dom";
 
-export function installSendHook(store: AnnotationStore): () => void {
+export function installSendHook(store: AnnotationStore, agents: AgentDirectory): () => void {
   const attach = (input: DomTextArea) => {
     if (input.readOnly || input.disabled) return;
     // Slash commands run in the app and never reach the agent.
     if (input.value.trimStart().startsWith("/")) return;
     const agentId = agentIdAround(input);
     if (!agentId) return;
-    const annotations = store.pending(agentId);
+    const annotations = store.pending(agentId, agents.workspaceOf(agentId));
     if (annotations.length === 0) return;
     const block = paragraphAfter(input.value, formatAnnotations(annotations));
     if (!insertIntoComposer(input, input.value.length, block)) return;
-    web.window.setTimeout(() => settle(input, agentId, annotations, block), 0);
+    web.window.setTimeout(() => settle(input, annotations, block), 0);
   };
 
-  const settle = (input: DomTextArea, agentId: string, annotations: Annotation[], block: string) => {
+  const settle = (input: DomTextArea, annotations: Annotation[], block: string) => {
     const at = input.value.lastIndexOf(block);
     if (at >= 0) {
       deleteFromComposer(input, at, at + block.length);
       return;
     }
     const ids = annotations.map((annotation) => annotation.id);
-    store.markSent(agentId, ids).catch((error: unknown) => logError("Could not mark annotations sent", error));
+    store.markSent(ids).catch((error: unknown) => logError("Could not mark annotations sent", error));
   };
 
   const onKeyDown: DomListener = (raw) => {

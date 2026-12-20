@@ -10,9 +10,9 @@ import { Platform, Pressable, Text, View, type PressableStateCallbackType } from
 import type { Annotation } from "../shared/annotations";
 import { sendMessage } from "./actions";
 import type { AgentObserver } from "./agents";
-import { annotationLabel, excerpt, formatAnnotations } from "./format";
+import { annotationLabel, excerpt, fileLabel, formatAnnotations } from "./format";
 import type { AnnotationStore } from "./store";
-import { collapseParent, defaultSendBehavior, editAnnotationInChat } from "./web";
+import { collapseParent, defaultSendBehavior, editAnnotationInPlace } from "./web";
 import { BADGE_COLOR } from "./web/theme";
 
 type Theme = PluginButtonContentProps["theme"];
@@ -31,8 +31,9 @@ function NoIcon() {
 
 /**
  * One "N annotations" pill per agent in the composer track, shown while that
- * agent has annotations waiting for its next message. It opens a panel built
- * like the Tasks and Subagents panels.
+ * agent has annotations waiting for its next message: its chat's own and
+ * those on files of its workspace. It opens a panel built like the Tasks and
+ * Subagents panels.
  */
 export function createComposerPills(client: PluginClientContext, store: AnnotationStore): ComposerPills {
   const Content = createAnnotationsPanel(store);
@@ -46,7 +47,7 @@ export function createComposerPills(client: PluginClientContext, store: Annotati
 
   const unsubscribe = store.subscribe(() => {
     for (const [agentId, pill] of pills) {
-      const count = store.pending(agentId).length;
+      const count = store.pending(agentId, pill.workspaceId).length;
       if (count === pill.count) continue;
       pill.count = count;
       pill.registration.update({ label: annotationLabel(count), visible: count > 0 });
@@ -59,7 +60,7 @@ export function createComposerPills(client: PluginClientContext, store: Annotati
       const existing = pills.get(agent.id);
       if (existing?.workspaceId === agent.workspaceId) return;
       existing?.registration.remove();
-      const count = store.pending(agent.id).length;
+      const count = store.pending(agent.id, agent.workspaceId).length;
       const registration = client.addComposerPill({
         id: "annotations",
         workspaceId: agent.workspaceId,
@@ -89,8 +90,18 @@ function createAnnotationsPanel(store: AnnotationStore): ComponentType<PluginBut
 
   return function AnnotationsPanel(props: PluginButtonContentProps) {
     const agentId = props.context === "agent" ? props.agentId : null;
-    const all = useSyncExternalStore(subscribe, () => (agentId ? store.get(agentId) : none));
-    const pending = useMemo(() => all.filter((annotation) => annotation.status === "pending"), [all]);
+    const { workspaceId } = props;
+    const version = useSyncExternalStore(subscribe, () => store.version);
+    // Chat and file annotations are numbered apart, as their badges are.
+    const { inChat, inFiles } = useMemo(() => {
+      const waiting = (list: readonly Annotation[]) => list.filter((annotation) => annotation.status === "pending");
+      return {
+        inChat: agentId ? waiting(store.inChat(agentId)) : none,
+        inFiles: agentId ? waiting(store.inFiles(workspaceId)) : none,
+      };
+      // `version` is a dependency only: it changes whenever the store does.
+    }, [agentId, workspaceId, version]);
+    const pending = useMemo(() => [...inChat, ...inFiles], [inChat, inFiles]);
     const paseo = usePaseo();
     const toast = useToast();
     const [sending, setSending] = useState(false);
@@ -108,7 +119,7 @@ function createAnnotationsPanel(store: AnnotationStore): ComponentType<PluginBut
       setSending(true);
       try {
         const outcome = await sendMessage(paseo, agentId, formatAnnotations(pending), defaultSendBehavior());
-        await store.markSent(agentId, pending.map((annotation) => annotation.id));
+        await store.markSent(pending.map((annotation) => annotation.id));
         if (outcome === "queued") toast.show("Queued, sends when the current turn ends");
         close();
       } catch (error) {
@@ -122,32 +133,39 @@ function createAnnotationsPanel(store: AnnotationStore): ComponentType<PluginBut
     return (
       <View style={styles.panel}>
         <ScrollView style={styles.list}>
-          {pending.map((annotation, index) =>
-            editing === annotation.id ? (
-              <EditRow
-                key={annotation.id}
-                annotation={annotation}
-                theme={theme}
-                onDone={(comment) => {
-                  setEditing(null);
-                  if (comment !== null) store.setComment(annotation, comment).catch(report("Could not save"));
-                }}
-              />
-            ) : (
-              <AnnotationRow
-                key={annotation.id}
-                annotation={annotation}
-                number={index + 1}
-                theme={theme}
-                actionsAlwaysVisible={Platform.OS !== "web" || layout.compact}
-                onPress={() => {
-                  // On the web the card opens at the passage; elsewhere, or when the
-                  // passage is not on screen, the comment is edited here.
-                  if (editAnnotationInChat(annotation)) close();
-                  else setEditing(annotation.id);
-                }}
-                onRemove={() => store.remove(agentId, [annotation.id]).catch(report("Could not delete"))}
-              />
+          {[inChat, inFiles].map((group, groupIndex) =>
+            group.length === 0 ? null : (
+              <View key={groupIndex === 0 ? "chat" : "files"}>
+                {groupIndex === 1 && inChat.length > 0 ? <Text style={styles.sectionLabel}>Files</Text> : null}
+                {group.map((annotation, index) =>
+                  editing === annotation.id ? (
+                    <EditRow
+                      key={annotation.id}
+                      annotation={annotation}
+                      theme={theme}
+                      onDone={(comment) => {
+                        setEditing(null);
+                        if (comment !== null) store.setComment(annotation, comment).catch(report("Could not save"));
+                      }}
+                    />
+                  ) : (
+                    <AnnotationRow
+                      key={annotation.id}
+                      annotation={annotation}
+                      number={index + 1}
+                      theme={theme}
+                      actionsAlwaysVisible={Platform.OS !== "web" || layout.compact}
+                      onPress={() => {
+                        // On the web the card opens at the passage; elsewhere, or when the
+                        // passage is not on screen, the comment is edited here.
+                        if (editAnnotationInPlace(annotation)) close();
+                        else setEditing(annotation.id);
+                      }}
+                      onRemove={() => store.remove([annotation.id]).catch(report("Could not delete"))}
+                    />
+                  ),
+                )}
+              </View>
             ),
           )}
         </ScrollView>
@@ -158,7 +176,7 @@ function createAnnotationsPanel(store: AnnotationStore): ComponentType<PluginBut
             accessibilityLabel="Remove all annotations"
             disabled={busy}
             onPress={() => {
-              store.remove(agentId, pending.map((annotation) => annotation.id)).catch(report("Could not clear"));
+              store.remove(pending.map((annotation) => annotation.id)).catch(report("Could not clear"));
               close();
             }}
             style={(state) => [styles.button, state.pressed && styles.pressed, busy && styles.disabled]}
@@ -238,7 +256,9 @@ function AnnotationRow({
 }) {
   const styles = useMemo(() => createStyles(theme), [theme]);
   const comment = annotation.comment.trim();
-  const passage = excerpt(annotation.anchorText || annotation.quote, 80);
+  const excerpted = excerpt(annotation.anchorText || annotation.quote, 80);
+  // A file passage names its file; the passage itself is in the card.
+  const passage = annotation.file ? `${fileLabel(annotation.file)} · ${excerpted}` : excerpted;
   return (
     <PanelRow theme={theme} accessibilityLabel={`Annotation ${number}: ${comment || passage}`} onPress={onPress}>
       {({ active }) => (
@@ -315,7 +335,10 @@ function isHovered(state: PressableStateCallbackType): boolean {
   return "hovered" in state && state.hovered === true;
 }
 
-/** The Tasks and Subagents panel geometry, inside the plugin popover's 12px padding. */
+/**
+ * The Tasks and Subagents panel geometry. Plugin popovers are a raw canvas
+ * with no host padding (Paseo 0.20 and later), so the panel supplies its own.
+ */
 function createStyles(theme: Theme) {
   const { colors } = theme;
   const row = {
@@ -329,9 +352,17 @@ function createStyles(theme: Theme) {
     borderRadius: 6,
   };
   return {
-    // The host pads popover content by 12px; panels sit 4px from the surface.
-    panel: { marginHorizontal: -12, marginVertical: -8 },
-    list: { flexGrow: 0 },
+    // Rows sit 4px from the surface. The list shrinks and scrolls inside the
+    // popover's height cap, so the footer stays in view.
+    panel: { flexShrink: 1, minHeight: 0, paddingVertical: 4 },
+    list: { flexGrow: 0, flexShrink: 1, minHeight: 0 },
+    sectionLabel: {
+      marginHorizontal: 12,
+      marginTop: 8,
+      marginBottom: 2,
+      fontSize: 12,
+      color: colors.foregroundMuted,
+    },
     row,
     rowActive: { ...row, backgroundColor: colors.surface2 },
     disabled: { opacity: 0.5 },

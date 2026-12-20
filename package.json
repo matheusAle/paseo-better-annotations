@@ -1,8 +1,8 @@
 {
-  "name": "paseo-annotations",
+  "name": "better-annotations",
   "private": true,
-  "version": "0.1.0",
-  "description": "Comment on any part of an agent's answer, like reviewing a doc",
+  "version": "1.0.0",
+  "description": "Comment on parts of an agent's answer, a Markdown file, or source code, and send the comments with your next message",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
@@ -31,6 +31,6 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/neunzig-zehn/paseo-annotations.git"
+    "url": "git+https://github.com/matheusAle/better-annotations.git"
   }
 }

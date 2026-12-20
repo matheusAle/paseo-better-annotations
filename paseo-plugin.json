@@ -1,7 +1,7 @@
 {
-  "id": "annotations",
-  "name": "Annotations",
-  "description": "Comment on any part of an agent's answer, like reviewing a doc",
+  "id": "better-annotations",
+  "name": "Better Annotations",
+  "description": "Comment on parts of an agent's answer, a Markdown file, or source code, and send the comments with your next message",
   "icon": "assets/icon.png",
   "media": [
     "assets/hero.png",

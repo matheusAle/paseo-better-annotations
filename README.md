@@ -7,10 +7,10 @@ A [Paseo](https://paseo.sh) plugin for reviewing an agent's answer, a Markdown f
 Enable plugins on the target host under **Settings → Plugins**, then:
 
 ```bash
-paseo plugin add matheusAle/better-annotations
+paseo plugin add matheusale/better-annotations
 ```
 
-Until the registry listing is published, install from Git with `paseo plugin add git:matheusAle/paseo-better-annotations`. Use `--host <url>` to install on another daemon. It installs as `better-annotations`. Remove the original Annotations plugin first: both draw the same toolbar and would add each annotation to a message twice.
+To install from Git instead, use `paseo plugin add git:matheusAle/paseo-better-annotations`. Use `--host <url>` to install on another daemon. It installs as `better-annotations`. Remove the original Annotations plugin first: both draw the same toolbar and would add each annotation to a message twice.
 
 ## Develop
 
@@ -34,12 +34,12 @@ paseo plugin reload better-annotations
 | `server/store.ts`        | Daemon  | `<PASEO_HOME>/plugin-data/better-annotations/annotations.json`, mode 0600              |
 | `shared/annotations.ts`  | Both    | Annotation schema and RPC contracts                                             |
 
-Paseo 0.11.1 has no plugin API for chat selections, the message box, or chat decorations, so `client/web/` drives the app's DOM. Every host selector and internal it relies on is listed at the top of `client/web/dom.ts`; check that file first when a Paseo release breaks the plugin.
+Paseo has no plugin API for chat selections, chat decorations, or the moment a message is sent, so `client/web/` reads the app's DOM. It changes the message box only through the plugin composer API (`client.composers`, Paseo 0.23.0 and later), since the composer is a rich-text editor. Every host selector and internal it relies on is listed at the top of `client/web/dom.ts`; check that file first when a Paseo release breaks the plugin.
 
 - `popover.ts` reads a selection in a chat transcript, a Markdown Preview, or a Source editor, and draws the selection toolbar and the annotation card, styled after Paseo's browser annotation card, in a shadow root on `document.body`.
 - `markers.ts` tints annotated passages in chats and file views through the CSS Custom Highlight API and pins numbered badges to waiting ones, styled after Paseo's browser annotation badges.
 - `code.ts` reads Source selections and finds code passages again through the CodeMirror view (`codeViewOf` in `dom.ts`), so lines come from the editor and passages outside the rendered lines wait until they scroll in.
-- `send-hook.ts` appends waiting annotations, the chat's own and its workspace's file annotations, to the composer on Enter or the send button, and takes them back out when the key did not send.
+- `send-hook.ts` appends waiting annotations, the chat's own and its workspace's file annotations, to the prompt through the composer API on the keys that send or a press of Send, and takes them back out when nothing was sent.
 
 With the plugin on several hosts, each installation only handles chats of agents on its own host (`client/agents.ts`).
 

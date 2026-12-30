@@ -2,27 +2,18 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Platform } from "react-native";
 import type { Annotation } from "../shared/annotations";
 import { startNewChat, type SendBehavior } from "./actions";
+import { logError } from "./log";
 import type { AgentDirectory } from "./agents";
 import type { AnnotationStore, NewAnnotation } from "./store";
-import {
-  COMPOSER,
-  agentIdAround,
-  composerAround,
-  currentServerId,
-  isVisible,
-  isWebDom,
-  openAgentTab,
-  readSendBehavior,
-  web,
-  type DomElement,
-} from "./web/dom";
+import { isWebDom, readSendBehavior, web, type DomElement } from "./web/dom";
 import { installMarkers, type Markers } from "./web/markers";
 import { installPopover, type Passage } from "./web/popover";
 import { installSendHook } from "./web/send-hook";
 import { installPageStyle } from "./web/theme";
 
-/** How long a newly opened chat may take to show its composer. */
-const COMPOSER_WAIT_MS = 4000;
+/** How long a newly created agent may take to reach this client's composers. */
+const NEW_AGENT_WAIT_MS = 4000;
+const NEW_AGENT_POLL_MS = 100;
 
 /** The installed markers, for the composer pill's "show the passage". */
 let installedMarkers: Markers | null = null;
@@ -52,6 +43,7 @@ export function installWebAnnotations(
     return { ...common, agentId, file: null, anchor: agentId === target.agentId ? target.anchor : null };
   };
 
+  const composers: PluginClientContext["composers"] = (selector) => client.composers(selector);
   const removePageStyle = installPageStyle();
   let markers: Markers | null = null;
   const popover = installPopover({
@@ -64,21 +56,19 @@ export function installWebAnnotations(
       const active = web.document.activeElement;
       const fromCard =
         !active || active === web.document.body || active.getAttribute("data-paseo-annotations-field") !== null;
-      if (fromCard) composerAround(passage.surface)?.focus({ preventScroll: true });
+      if (fromCard) focusComposer(composers, passage.target.agentId, 0);
     },
     async ask(passage, comment) {
       // The toolbar offers "Ask in new chat" for chat passages only.
       if (passage.target.kind !== "chat") throw new Error("Ask in new chat works from a chat.");
-      const serverId = currentServerId();
-      if (!serverId) throw new Error("Could not tell which host this chat is on.");
       const chat = await startNewChat(client.paseo, {
         sourceAgentId: passage.target.agentId,
         anchorText: passage.anchorText,
         comment,
       });
       await store.add(toAnnotation(passage, comment, chat.agentId));
-      openAgentTab({ serverId, workspaceId: chat.workspaceId, agentId: chat.agentId });
-      focusComposerWhenShown(chat.agentId);
+      // Focusing an agent's composer opens its tab.
+      focusComposer(composers, chat.agentId, NEW_AGENT_WAIT_MS);
     },
     save: (annotation, comment) => store.setComment(annotation, comment),
     remove: (annotation) => store.remove([annotation.id]),
@@ -87,7 +77,7 @@ export function installWebAnnotations(
   const installed = installMarkers(store, popover.showAnnotation);
   markers = installed;
   installedMarkers = installed;
-  const removeSendHook = installSendHook(store, agents);
+  const removeSendHook = installSendHook(composers, store, agents);
 
   return () => {
     if (installedMarkers === installed) installedMarkers = null;
@@ -123,15 +113,20 @@ export function defaultSendBehavior(): SendBehavior {
   return Platform.OS === "web" && isWebDom() ? readSendBehavior() : "steer";
 }
 
-/** Focuses the agent's composer once its tab is showing, or gives up quietly. */
-function focusComposerWhenShown(agentId: string): void {
-  const deadline = Date.now() + COMPOSER_WAIT_MS;
+/**
+ * Focuses the agent's composer, opening its tab when it is not on screen.
+ * A new agent can take a moment to reach this client, so its composer is
+ * looked for again for up to `waitMs`; then the plugin gives up quietly.
+ */
+function focusComposer(composers: PluginClientContext["composers"], agentId: string, waitMs: number): void {
+  const deadline = Date.now() + waitMs;
   const attempt = () => {
-    const input = Array.from(web.document.querySelectorAll(COMPOSER)).find(
-      (element) => isVisible(element) && agentIdAround(element) === agentId,
-    );
-    if (input) input.focus({ preventScroll: true });
-    else if (Date.now() < deadline) web.window.requestAnimationFrame(attempt);
+    const composer = composers({ agentId })[0];
+    if (composer) {
+      composer.focus().catch((error: unknown) => logError("Could not focus the message box", error));
+    } else if (Date.now() < deadline) {
+      web.window.setTimeout(attempt, NEW_AGENT_POLL_MS);
+    }
   };
-  web.window.requestAnimationFrame(attempt);
+  attempt();
 }

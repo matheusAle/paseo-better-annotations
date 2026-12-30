@@ -2,75 +2,87 @@
  * Pending annotations join the next message sent from the agent's composer:
  * the chat's own, and those on files of the agent's workspace.
  *
- * Paseo has no hook before a message is sent, so this listens in the capture
- * phase, ahead of the composer: on Enter, or a press of the send button, the
- * annotations are appended to the message box through the browser's editing
- * path. The composer then reads its live text and sends it. One task later the
- * outcome is visible: an emptied composer means the message went out; text
- * still in place means the key did something else (a newline on a narrow
- * layout, an autocomplete pick, a busy composer) and the block is taken out.
+ * Paseo has no hook that changes a message before it is sent, so this listens
+ * in the capture phase, ahead of the composer: on the keys that send, or a
+ * press of Send, the annotations are appended to the prompt through the
+ * plugin composer API. The composer then reads its live text and sends it.
+ * One task later the outcome is visible: an emptied prompt means the message
+ * went out; the block still in place means nothing was sent (an empty
+ * composer, a busy one) and it is taken back out.
  */
 
+import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { Annotation } from "../../shared/annotations";
 import type { AgentDirectory } from "../agents";
 import { formatAnnotations, paragraphAfter } from "../format";
 import { logError } from "../log";
 import type { AnnotationStore } from "../store";
 import {
-  COMPOSER,
   COMPOSER_ROOT,
   agentIdAround,
-  deleteFromComposer,
   elementOf,
-  insertIntoComposer,
+  isSendButton,
+  readSendShortcut,
   web,
-  type DomButton,
   type DomKeyboardEvent,
   type DomListener,
-  type DomTextArea,
 } from "./dom";
 
-export function installSendHook(store: AnnotationStore, agents: AgentDirectory): () => void {
-  const attach = (input: DomTextArea) => {
-    if (input.readOnly || input.disabled) return;
+type Composers = PluginClientContext["composers"];
+
+export function installSendHook(
+  composers: Composers,
+  store: AnnotationStore,
+  agents: AgentDirectory,
+): () => void {
+  const composerOf = (agentId: string) => composers({ agentId })[0] ?? null;
+
+  const attach = (agentId: string) => {
+    const composer = composerOf(agentId);
+    if (!composer) return;
+    const prompt = composer.prompt;
     // Slash commands run in the app and never reach the agent.
-    if (input.value.trimStart().startsWith("/")) return;
-    const agentId = agentIdAround(input);
-    if (!agentId) return;
+    if (prompt.trimStart().startsWith("/")) return;
     const annotations = store.pending(agentId, agents.workspaceOf(agentId));
     if (annotations.length === 0) return;
-    const block = paragraphAfter(input.value, formatAnnotations(annotations));
-    if (!insertIntoComposer(input, input.value.length, block)) return;
-    web.window.setTimeout(() => settle(input, annotations, block), 0);
+    const block = paragraphAfter(prompt, formatAnnotations(annotations));
+    try {
+      composer.setPrompt(prompt + block);
+    } catch (error) {
+      logError("Could not add annotations to the message", error);
+      return;
+    }
+    web.window.setTimeout(() => settle(agentId, annotations, block), 0);
   };
 
-  const settle = (input: DomTextArea, annotations: Annotation[], block: string) => {
-    const at = input.value.lastIndexOf(block);
-    if (at >= 0) {
-      deleteFromComposer(input, at, at + block.length);
+  const settle = (agentId: string, annotations: Annotation[], block: string) => {
+    const composer = composerOf(agentId);
+    const prompt = composer?.prompt ?? "";
+    const at = prompt.lastIndexOf(block);
+    if (composer && at >= 0) {
+      composer.setPrompt(prompt.slice(0, at) + prompt.slice(at + block.length));
       return;
     }
     const ids = annotations.map((annotation) => annotation.id);
     store.markSent(ids).catch((error: unknown) => logError("Could not mark annotations sent", error));
   };
 
+  /** Enter sends, or Cmd/Ctrl+Enter under Settings → Sending → Send with Cmd/Ctrl+Enter. */
   const onKeyDown: DomListener = (raw) => {
     const event = raw as DomKeyboardEvent;
     if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing) return;
+    if (readSendShortcut() === "mod-enter" && !event.metaKey && !event.ctrlKey) return;
     const target = elementOf(event.target);
-    // A well-known element: the selector matches only the composer's textarea.
-    if (target?.matches(COMPOSER)) attach(target as DomTextArea);
+    if (!target?.closest(COMPOSER_ROOT)) return;
+    const agentId = agentIdAround(target);
+    if (agentId && agents.has(agentId)) attach(agentId);
   };
 
-  /** The send button is the composer's last button, shown only while it holds text. */
   const onClick: DomListener = (event) => {
-    const pressed = elementOf(event.target)?.closest("button") as DomButton | null;
-    const root = pressed?.closest(COMPOSER_ROOT);
-    if (!pressed || !root || pressed.disabled) return;
-    const buttons = root.querySelectorAll("button");
-    if (buttons[buttons.length - 1] !== pressed) return;
-    const input = root.querySelector(COMPOSER) as DomTextArea | null;
-    if (input?.value.trim()) attach(input);
+    const target = elementOf(event.target);
+    if (!target?.closest(COMPOSER_ROOT) || !isSendButton(target)) return;
+    const agentId = agentIdAround(target);
+    if (agentId && agents.has(agentId)) attach(agentId);
   };
 
   web.document.addEventListener("keydown", onKeyDown, true);

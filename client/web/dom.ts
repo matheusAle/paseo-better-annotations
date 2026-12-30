@@ -1,18 +1,18 @@
 /*
  * The page this plugin drives, and the parts of the DOM it uses.
  *
- * Paseo has no plugin API for chat selections, the message box, or chat
- * decorations, so the web client reads and writes the app's own markup. Every
- * host selector is listed in this file; when a Paseo release renames one, this
- * is the place to fix. Checked against Paseo 0.11.1; the Markdown file view
- * and the Source view against Paseo 0.22.1.
+ * Paseo has no plugin API for chat selections, chat decorations, or the
+ * moment a message is sent, so the web client reads the app's own markup. The
+ * message box itself is reached through the plugin composer API. Every host
+ * selector is listed in this file; when a Paseo release renames one, this is
+ * the place to fix. Checked against Paseo 0.23.2.
  *
  * The plugin typechecks without the DOM library, so the browser APIs it uses
  * are declared here by hand and reached through `web`. Only code under
  * `client/web` imports this module, and only after `isWebDom()` passed.
  *
- * `nearestUnique`, `readPassage`, and the composer editing helpers are adapted
- * from paseo-quote; see NOTICE.md.
+ * `nearestUnique` and `readPassage` are adapted from paseo-quote; see
+ * NOTICE.md.
  */
 
 import type { Annotation } from "../../shared/annotations";
@@ -28,9 +28,20 @@ export const MESSAGE_ID_ATTRIBUTE = "data-message-id";
 /** The message bodies inside rows; they tell a user message from an assistant one. */
 export const USER_MESSAGE = '[data-testid="user-message"]';
 const ASSISTANT_MESSAGE = '[data-testid="assistant-message"]';
-/** The composer and its textarea. Every retained chat has one, visible or not. */
+/** The composer. Every retained chat has one, visible or not. */
 export const COMPOSER_ROOT = '[data-testid="message-input-root"]';
-export const COMPOSER = "textarea[data-composer-input]";
+/**
+ * The Send button's component takes the send action. Its parent, the
+ * composer's primary action, takes it too, and renders the button only while
+ * `isSend`; otherwise it shows another control, such as stopping dictation.
+ * While loading, the button stops the turn instead of sending.
+ */
+const SEND_ACTION_PROP = "onDefaultSendAction";
+const SEND_ACTION_IS_SEND_PROP = "isSend";
+const SEND_ACTION_DISABLED_PROP = "isSendButtonDisabled";
+const SEND_ACTION_LOADING_PROP = "canPressLoadingButton";
+/** Only components inside the Send button take the send action, so the walk can be generous. */
+const SEND_ACTION_DEPTH = 60;
 /** A split-view pane; its tab row names the agent whose chat it shows. */
 const PANE = '[data-testid^="workspace-pane-"]';
 const ACTIVE_AGENT_TAB = '[data-testid^="workspace-tab-agent_"][aria-selected="true"]';
@@ -39,9 +50,6 @@ const AGENT_TAB_PREFIX = "workspace-tab-agent_";
 const REACT_FIBER_PREFIX = "__reactFiber$";
 /** The chat's `agentId` owner sits a few dozen components above its DOM nodes. */
 const FIBER_DEPTH = 120;
-/** The visible workspace, named `workspace-deck-entry-<serverId>:<workspaceId>`. */
-const DECK_ENTRY = '[data-testid^="workspace-deck-entry-"]';
-const DECK_ENTRY_PREFIX = "workspace-deck-entry-";
 /** Markdown serialization hints the host puts on rendered assistant messages. */
 const CODE_BLOCK = '[data-paseo-markdown-tag="pre"]';
 const CODE_SPAN = '[data-paseo-markdown-tag="code"]';
@@ -65,8 +73,6 @@ const CODE_CONTENT = ".cm-content";
 const CODE_TILE_PROPERTY = "cmTile";
 /** Where older CodeMirror 6 releases kept the content view, whose `rootView` holds the view. */
 const LEGACY_CODE_VIEW_PROPERTY = "cmView";
-/** The app opens an agent's tab when a web notification is clicked. */
-const OPEN_AGENT_EVENT = "paseo:web-notification-click";
 /** Where the app keeps Settings; the legacy key predates the current one. */
 const APP_SETTINGS_KEYS = ["@paseo:app-settings", "@paseo:settings"];
 
@@ -169,10 +175,6 @@ export interface DomTextArea extends DomElement {
   rows: number;
   readOnly: boolean;
   disabled: boolean;
-  scrollTop: number;
-  readonly scrollHeight: number;
-  readonly selectionStart: number;
-  readonly selectionEnd: number;
   setSelectionRange(start: number, end: number): void;
 }
 
@@ -230,7 +232,6 @@ interface Web {
   window: DomEventTarget & {
     readonly innerWidth: number;
     readonly innerHeight: number;
-    readonly location: { readonly pathname: string };
     getSelection(): DomSelection | null;
     getComputedStyle(element: DomElement): DomStyle;
     setTimeout(callback: () => void, ms: number): number;
@@ -247,11 +248,8 @@ interface Web {
     createElement(tag: "textarea"): DomTextArea;
     createRange(): DomRange;
     createTreeWalker(root: DomNode, whatToShow: number): DomTreeWalker;
-    execCommand(command: "insertText" | "delete", showUi: boolean, value?: string): boolean;
     querySelectorAll(selector: string): ArrayLike<DomElement>;
   };
-  Event: new (type: string, init?: { bubbles?: boolean }) => DomEvent;
-  CustomEvent: new (type: string, init: { cancelable?: boolean; detail: unknown }) => DomEvent;
   DataTransfer?: new () => DomDataTransfer;
   ClipboardEvent?: new (
     type: string,
@@ -317,6 +315,36 @@ function agentIdFromFiber(element: DomElement): string | null {
   return stringPropsAbove(element, ["agentId"]).agentId ?? null;
 }
 
+/** Whether `element` is part of an enabled Send button. */
+export function isSendButton(element: DomElement): boolean {
+  let fiber = fiberOf(element);
+  for (let depth = 0; depth < SEND_ACTION_DEPTH && fiber && typeof fiber === "object"; depth += 1) {
+    const props: unknown = Reflect.get(fiber, "memoizedProps");
+    if (props && typeof props === "object" && typeof Reflect.get(props, SEND_ACTION_PROP) === "function") {
+      // Reached the primary action first: the pressed control is not the Send button.
+      if (SEND_ACTION_IS_SEND_PROP in props) return false;
+      return (
+        Reflect.get(props, SEND_ACTION_DISABLED_PROP) !== true &&
+        Reflect.get(props, SEND_ACTION_LOADING_PROP) !== true
+      );
+    }
+    fiber = Reflect.get(fiber, "return");
+  }
+  return false;
+}
+
+/**
+ * The React fiber of `element`, or of its nearest ancestor that React
+ * rendered. Editors such as the composer's build their own DOM, which has none.
+ */
+function fiberOf(element: DomElement): unknown {
+  for (let node: DomElement | null = element; node; node = node.parentElement) {
+    const key = Object.keys(node).find((name) => name.startsWith(REACT_FIBER_PREFIX));
+    if (key) return Reflect.get(node, key);
+  }
+  return null;
+}
+
 /**
  * The nearest non-empty string value of each prop in `names`, read from the
  * components above `element`. The walk ends once every prop is found.
@@ -327,8 +355,7 @@ function stringPropsAbove<Name extends string>(
 ): Partial<Record<Name, string>> {
   const found: Partial<Record<Name, string>> = {};
   let missing = names.length;
-  const key = Object.keys(element).find((name) => name.startsWith(REACT_FIBER_PREFIX));
-  let fiber: unknown = key ? Reflect.get(element, key) : null;
+  let fiber = fiberOf(element);
   for (let depth = 0; depth < FIBER_DEPTH && missing > 0 && fiber && typeof fiber === "object"; depth += 1) {
     const props: unknown = Reflect.get(fiber, "memoizedProps");
     if (props && typeof props === "object") {
@@ -466,11 +493,6 @@ export function visibleTranscripts(): DomElement[] {
   return Array.from(web.document.querySelectorAll(CHAT_SCROLL)).filter(isVisible);
 }
 
-export function composerAround(transcript: DomElement): DomTextArea | null {
-  const input = nearestUnique(transcript, COMPOSER) as DomTextArea | null;
-  return input && !input.readOnly && !input.disabled ? input : null;
-}
-
 /** The transcript row `element` sits in, and what kind of message it shows. */
 export function rowAnchor(element: DomElement): Annotation["anchor"] {
   const messageId = element.closest(MESSAGE_ROW)?.getAttribute(MESSAGE_ID_ATTRIBUTE);
@@ -483,39 +505,30 @@ export function rowAnchor(element: DomElement): Annotation["anchor"] {
   return { messageId, role };
 }
 
-/** The selected host, from the `/h/<serverId>/…` route or the visible workspace. */
-export function currentServerId(): string | null {
-  const match = /^\/h\/([^/]+)/.exec(web.window.location.pathname);
-  if (match) return decodeURIComponent(match[1]!);
-  const entry = Array.from(web.document.querySelectorAll(DECK_ENTRY)).find(isVisible);
-  const id = entry?.getAttribute("data-testid")?.slice(DECK_ENTRY_PREFIX.length);
-  return id?.split(":")[0] || null;
-}
-
-/** Opens and focuses an agent's tab, the way a clicked notification does. */
-export function openAgentTab(target: { serverId: string; workspaceId: string; agentId: string }): void {
-  web.window.dispatchEvent(
-    new web.CustomEvent(OPEN_AGENT_EVENT, { cancelable: true, detail: { data: target } }),
-  );
-}
-
 /** Settings → Sending → Default send, as the composer reads it. */
 export function readSendBehavior(): "interrupt" | "steer" | "queue" {
+  const value = readAppSetting("sendBehavior");
+  return value === "interrupt" || value === "queue" ? value : "steer";
+}
+
+/** Settings → Sending → Send shortcut: Enter, or Cmd/Ctrl+Enter. */
+export function readSendShortcut(): "enter" | "mod-enter" {
+  return readAppSetting("sendShortcut") === "mod-enter" ? "mod-enter" : "enter";
+}
+
+/** One stored app setting, or undefined to fall back to the app's own default. */
+function readAppSetting(name: string): unknown {
   for (const key of APP_SETTINGS_KEYS) {
     try {
       const raw = web.localStorage.getItem(key);
       if (raw === null) continue;
       const settings: unknown = JSON.parse(raw);
-      const value =
-        settings && typeof settings === "object" && "sendBehavior" in settings
-          ? settings.sendBehavior
-          : undefined;
-      return value === "interrupt" || value === "queue" ? value : "steer";
+      return settings && typeof settings === "object" ? Reflect.get(settings, name) : undefined;
     } catch {
       // Unreadable settings fall through to the app's own default.
     }
   }
-  return "steer";
+  return undefined;
 }
 
 export interface PassageSource {
@@ -592,47 +605,4 @@ export function findPassage(roots: readonly DomElement[], needle: string): DomRa
   range.setStart(nodes[nodeIndex[at]!]!, offsets[at]!);
   range.setEnd(nodes[nodeIndex[last]!]!, offsets[last]! + 1);
   return range;
-}
-
-// ---------------------------------------------------------------------------
-// Editing the composer
-
-/**
- * Inserts `text` at `at` through the browser's editing path, so the composer's
- * change handler sees a real edit, then puts the caret back where it was.
- */
-export function insertIntoComposer(input: DomTextArea, at: number, text: string): boolean {
-  const before = input.value;
-  const caret = [input.selectionStart, input.selectionEnd] as const;
-  input.focus({ preventScroll: true });
-  input.setSelectionRange(at, at);
-  const expected = before.slice(0, at) + text + before.slice(at);
-  let landed = web.document.execCommand("insertText", false, text) && input.value === expected;
-  if (!landed && input.value === before) {
-    setNativeValue(input, expected);
-    landed = input.value === expected;
-  }
-  const shift = (position: number) => (position >= at && at < before.length ? position + text.length : position);
-  input.setSelectionRange(shift(caret[0]), shift(caret[1]));
-  return landed;
-}
-
-/** Removes `[start, end)` from the composer through the editing path. */
-export function deleteFromComposer(input: DomTextArea, start: number, end: number): void {
-  const before = input.value;
-  const caret = [input.selectionStart, input.selectionEnd] as const;
-  input.setSelectionRange(start, end);
-  const expected = before.slice(0, start) + before.slice(end);
-  if (!web.document.execCommand("delete", false) || input.value !== expected) {
-    if (input.value === before) setNativeValue(input, expected);
-  }
-  const shift = (position: number) =>
-    position >= end ? position - (end - start) : Math.min(position, start);
-  input.setSelectionRange(shift(caret[0]), shift(caret[1]));
-}
-
-function setNativeValue(input: DomTextArea, value: string): void {
-  const prototype = Object.getPrototypeOf(input) as object;
-  Object.getOwnPropertyDescriptor(prototype, "value")?.set?.call(input, value);
-  input.dispatchEvent(new web.Event("input", { bubbles: true }));
 }

@@ -18,7 +18,7 @@ Better Annotations extends the Annotations plugin by neunzig-zehn. Install one o
 
 Selecting text, highlights, badges, and adding annotations to your message work in the desktop app and in the browser. On iOS and Android the pill and its panel work, but text selection uses the system menu, which a plugin cannot extend.
 
-Paseo has no plugin API for chat selections or the message box, so the plugin reads the app's page markup. A later Paseo release can break it until the plugin is updated. Requires Paseo 0.11.1 or later; annotating Markdown Previews needs Paseo 0.12 or later, and the Source view was checked against Paseo 0.22.1.
+Paseo has no plugin API for chat selections or for the moment a message is sent, so the plugin reads the app's page markup; the message box itself is changed through Paseo's plugin composer API. A later Paseo release can break it until the plugin is updated. Requires Paseo 0.23.0 or later.
 
 ## Data
 
